@@ -1,0 +1,92 @@
+name: Build PC (exe + installer with folder choice)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the project (lsw_pc_1.zip + lsw_pc_2.zip) or use the repo folder
+        shell: pwsh
+        run: |
+          $zs = @(Get-ChildItem -Recurse -Filter 'lsw_pc*.zip' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\.git\\' } | Sort-Object Name)
+          if ($zs) {
+            $dest = Join-Path $env:RUNNER_TEMP 'proj'; Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+            foreach ($z in $zs) { Write-Host "Unpacking $($z.FullName)"; Expand-Archive -Path $z.FullName -DestinationPath $dest -Force }
+            $mk = Get-ChildItem -Recurse -Path $dest -Filter Makefile.3ds | Select-Object -First 1
+          } else {
+            $mk = Get-ChildItem -Recurse -Filter Makefile.3ds | Select-Object -First 1
+          }
+          if (-not $mk) { throw 'No project found: upload lsw_pc_1.zip and lsw_pc_2.zip to the repo' }
+          $proj = $mk.Directory.FullName
+          if (-not (Test-Path "$proj\pc\installer.iss")) { throw "pc\installer.iss missing in $proj" }
+          "PROJECT_DIR=$proj" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building $proj (build id $(Get-Content "$proj\BUILD_ID.txt"))"
+      - name: Pack the game assets
+        shell: pwsh
+        run: |
+          cd $env:PROJECT_DIR
+          python -m pip install --quiet pillow numpy
+          if (-not (Test-Path gfx)) { tar xf gfx_pngs.tar }
+          python tools/pack_assets.py
+          if (-not (Test-Path pc_assets\assets.pak)) { throw 'assets.pak was not created' }
+          (Get-Item pc_assets\assets.pak).Length
+          # game icon (.ico) for the exe, the installer and the shortcuts
+          python -c "from PIL import Image; im=Image.open('icon_pc.png').convert('RGBA'); im.save('pc/app.ico', sizes=[(256,256),(64,64),(48,48),(32,32),(16,16)])"
+      - name: Install the MinGW compiler and SDL2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-SDL2 mingw-w64-x86_64-binutils
+      - name: Compile the game (UltimateSmashWars.exe)
+        shell: msys2 {0}
+        run: |
+          set -o pipefail
+          cd "$(cygpath -u "$PROJECT_DIR")/pc"
+          mkdir -p ../dist ../out
+          SRC="../source/game.c ../source/ai.c ../source/data_gen.c ../source/soft.c ../source/synth.c ../source/ui.c ../source/render.c ../source/model.c ../source/skel.c ../source/app.c"
+          ICON=""
+          echo 'IDI_ICON1 ICON "app.ico"' > app.rc
+          if windres app.rc -O coff -o app.o; then ICON=app.o; else echo "icon not embedded"; fi
+          gcc -D_GNU_SOURCE -ffp-contract=off -DLSW_SS=4 -DLSW_DEFAULT_SS=4 -DLSW_WIDE -DLSW_ONLINE -std=gnu11 -O2 -w $SRC ../source/main_sdl.c $ICON $(sdl2-config --cflags --libs) -lws2_32 -lm -o ../dist/UltimateSmashWars.exe 2>&1 | tee ../build.log
+          cp ../pc_assets/assets.pak ../dist/assets.pak
+          # copy every MinGW DLL the exe needs (SDL2.dll and friends) next to it
+          for d in $(ldd ../dist/UltimateSmashWars.exe | grep -i '/mingw64/' | awk '{print $3}'); do cp "$d" ../dist/; done
+          cp ../README.md ../dist/README.txt || true
+          ls -la ../dist
+      - name: Show compiler errors
+        if: failure()
+        shell: msys2 {0}
+        run: |
+          cd "$(cygpath -u "$PROJECT_DIR")"
+          echo "===== ERRORS ====="; grep -E 'error' build.log | sort -u | head -60 || true
+      - name: Build the installer (asks where to install)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup not found' }
+          cd "$env:PROJECT_DIR\pc"
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
+          Get-ChildItem ..\out
+      - name: Zip the portable version
+        shell: pwsh
+        run: |
+          cd $env:PROJECT_DIR
+          Compress-Archive -Path dist\* -DestinationPath out\UltimateSmashWars_portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usw-pc-installer
+          path: ${{ env.PROJECT_DIR }}/out/UltimateSmashWars_Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usw-pc-portable
+          path: ${{ env.PROJECT_DIR }}/out/UltimateSmashWars_portable.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: usw-pc-buildlog
+          path: ${{ env.PROJECT_DIR }}/build.log
+          if-no-files-found: ignore
